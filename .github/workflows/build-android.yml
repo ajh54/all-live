@@ -59,6 +59,11 @@ jobs:
         run: |
           dart analyze --fatal-warnings lib/modules/live_room/recovery_guard.dart test/desktop_parity_test.dart
           flutter analyze --no-fatal-infos --no-fatal-warnings lib/modules/live_room/live_room_controller.dart lib/app/sites.dart ../simple_live_core/lib/src/twitch_site.dart ../simple_live_core/lib/src/danmaku/twitch_danmaku.dart ../simple_live_core/lib/src/common/embedded_json.dart
+      - name: Live platform smoke checks
+        continue-on-error: true
+        timeout-minutes: 4
+        working-directory: android-source/simple_live_app
+        run: flutter test test/live_smoke_test.dart --reporter expanded > network-check.txt 2>&1
       - name: Build release APK
         working-directory: android-source/simple_live_app
         run: flutter build apk --release
@@ -80,6 +85,7 @@ jobs:
             android-source/LICENSE
             SOURCE.txt
             android-source/PORTING.md
+            android-source/simple_live_app/network-check.txt
             SHA256SUMS.txt
             apk-info.txt
             android-source/simple_live_app/pubspec.yaml
