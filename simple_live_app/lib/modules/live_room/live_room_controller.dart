@@ -383,6 +383,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   /// 加载直播间信息
   void loadData() async {
     final ticket = recovery.reset();
+    liveStatus.value = false;
     try {
       SmartDialog.showLoading(msg: "");
       loadError.value = false;
@@ -536,6 +537,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   @override
   void mediaError(String error) {
+    if (recovery.closed) return;
     super.mediaError(error);
     errorMsg.value = '播放连接中断';
     _recoverPlayback('播放器错误');
@@ -1065,11 +1067,17 @@ ${error is Error ? (error as Error).stackTrace : ""}''');
       //进入后台，关闭弹幕
       danmakuController?.clear();
       isBackground = true;
+      // Invalidate pending recovery so it cannot reopen playback in background.
+      recovery.reset();
     } else
     //返回前台
     if (state == AppLifecycleState.resumed) {
       Log.d("返回前台");
       isBackground = false;
+      _lastProgress = DateTime.now();
+      if (errorMsg.value.isNotEmpty && liveStatus.value) {
+        _recoverPlayback('返回前台后恢复播放');
+      }
     }
   }
 

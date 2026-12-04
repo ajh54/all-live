@@ -20,7 +20,15 @@ class TwitchDanmaku extends LiveDanmaku {
   Future<void> _connect(String channel, int generation) async {
     if (generation != _generation) return;
     try {
-      final socket = await WebSocket.connect('wss://irc-ws.chat.twitch.tv:443');
+      var abandoned = false;
+      final socket = await WebSocket.connect('wss://irc-ws.chat.twitch.tv:443')
+          .then((value) {
+            if (abandoned || generation != _generation) value.close();
+            return value;
+          }).timeout(const Duration(seconds: 20), onTimeout: () {
+            abandoned = true;
+            throw TimeoutException('Twitch IRC connection timed out');
+          });
       if (generation != _generation) { await socket.close(); return; }
       _socket = socket;
       socket.pingInterval = const Duration(seconds: 30);
