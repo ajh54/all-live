@@ -22,7 +22,7 @@ Twitch 需要手机自身能连接 Twitch 的网络；应用不调整系统代�
 
 ## 构建与验证
 
-工作流 .github/workflows/build-android-parity.yml 执行接口夹具测试、恢复预算/异步失效测试、
+工作流 .github/workflows/build-android.yml 执行接口夹具测试、恢复预算/异步失效测试、
 HLS/IRC/嵌入 JSON 测试、静态分析、Release APK 编译、apksigner 验签。
 签名沿用用户个人密钥，包名 com.xycz.simple_live，versionCode 11200。
 运行 flutter test simple_live_app/test/desktop_parity_test.dart 时应先进入 simple_live_app。
@@ -31,3 +31,4 @@ HLS/IRC/嵌入 JSON 测试、静态分析、Release APK 编译、apksigner 验�
 平台 API 可能变动，单元测试不代表所有线上频道可用。
 
 保留上游 GPL-3.0 许可证及 simple_live_core 原有许可证，源代码随构建提供。
+
