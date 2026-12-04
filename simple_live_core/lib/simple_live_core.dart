@@ -3,6 +3,7 @@ library simple_live_core;
 export 'src/interface/live_site.dart';
 export 'src/interface/live_danmaku.dart';
 export 'src/huya_site.dart';
+export 'src/twitch_site.dart';
 export 'src/bilibili_site.dart';
 export 'src/douyu_site.dart';
 export 'src/douyin_site.dart';

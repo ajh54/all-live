@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'recovery_guard.dart';
 import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -101,11 +102,112 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   /// 直播间加载失败
   var loadError = false.obs;
-  Error? error;
+  Object? error;
 
   // 开播时长状态变量
   var liveDuration = "00:00:00".obs;
   Timer? _liveDurationTimer;
+  final recovery = RecoveryGuard();
+  Timer? _watchdog;
+  Duration _lastPosition = Duration.zero;
+  DateTime _lastProgress = DateTime.now();
+  DateTime? _healthySince;
+
+  void _watchPlayback() {
+    if (isBackground || recovery.closed || recovery.busy || !liveStatus.value || !player.state.playing) {
+      _lastProgress = DateTime.now();
+      _healthySince = null;
+      return;
+    }
+    final now = DateTime.now();
+    if (player.state.position != _lastPosition) {
+      _lastPosition = player.state.position;
+      _lastProgress = now;
+      _healthySince ??= now;
+      if (now.difference(_healthySince!).inSeconds >= 60) recovery.healthy();
+    } else {
+      _healthySince = null;
+      if (now.difference(_lastProgress).inSeconds >= 25) {
+        _recoverPlayback('长时间没有播放进度');
+      }
+    }
+  }
+
+  Future<void> _recoverPlayback(String reason) async {
+    if (detail.value == null || !liveStatus.value || isBackground) return;
+    final ticket = recovery.begin();
+    if (ticket == null) {
+      if (recovery.exhausted) errorMsg.value = '自动恢复已停止，请手动刷新或切换线路';
+      return;
+    }
+    final source = site;
+    final channel = roomId;
+    final label = currentQualityInfo.value;
+    final line = currentLineIndex;
+    _healthySince = null;
+    addSysMsg('播放中断，正在重新取流（${recovery.attempts}/3）');
+    try {
+      await Future.delayed(Duration(seconds: recovery.attempts * 2));
+      if (!recovery.valid(ticket)) return;
+      final fresh = await source.liveSite.getRoomDetail(roomId: channel).timeout(const Duration(seconds: 25));
+      if (!recovery.valid(ticket)) return;
+      // Only an explicit platform status may mark the room offline.
+      if (!fresh.status && !fresh.isRecord) {
+        liveStatus.value = false;
+        errorMsg.value = '平台确认主播已下播';
+        await player.stop();
+        return;
+      }
+      final qualities = await source.liveSite.getPlayQualites(detail: fresh).timeout(const Duration(seconds: 25));
+      if (!recovery.valid(ticket)) return;
+      if (qualities.isEmpty) throw StateError('没有可用画质');
+      var qi = qualities.indexWhere((q) => q.quality == label);
+      if (qi < 0) qi = 0;
+      final urls = await source.liveSite.getPlayUrls(detail: fresh, quality: qualities[qi]).timeout(const Duration(seconds: 25));
+      if (!recovery.valid(ticket)) return;
+      if (urls.urls.isEmpty) throw StateError('没有可用线路');
+      detail.value = fresh;
+      qualites.value = qualities;
+      currentQuality = qi;
+      currentQualityInfo.value = qualities[qi].quality;
+      playUrls.value = urls.urls;
+      playHeaders = urls.headers;
+      currentLineIndex = ((line < 0 ? 0 : line) + (recovery.attempts > 1 ? 1 : 0)) % urls.urls.length;
+      await _openCurrentLine(ticket);
+    } catch (_) {
+      if (recovery.valid(ticket)) errorMsg.value = '重新取流失败，请检查网络或手动刷新';
+    } finally {
+      final active = recovery.valid(ticket);
+      recovery.finish(ticket);
+      if (active && errorMsg.value.isNotEmpty && liveStatus.value && !recovery.exhausted) {
+        _recoverPlayback(reason);
+      } else if (active && recovery.exhausted && errorMsg.value.isNotEmpty) {
+        addSysMsg('自动恢复已停止，请手动刷新或切换线路');
+      }
+    }
+  }
+
+  Future<void> _openCurrentLine(int ticket) async {
+    if (!recovery.valid(ticket) || currentLineIndex < 0 || currentLineIndex >= playUrls.length) return;
+    var url = playUrls[currentLineIndex];
+    if (AppSettingsController.instance.playerForceHttps.value) url = url.replaceFirst('http://', 'https://');
+    currentLineInfo.value = '线路${currentLineIndex + 1}';
+    errorMsg.value = '';
+    await initializePlayer();
+    if (!recovery.valid(ticket)) return;
+    // Larger bounded buffer for Twitch HLS; leave Android hardware decode under user control.
+    if (player.platform is NativePlayer) {
+      final native = player.platform as NativePlayer;
+      await native.setProperty('cache', 'yes');
+      await native.setProperty('demuxer-max-bytes', '67108864');
+      await native.setProperty('demuxer-readahead-secs', site.id == Constant.kTwitch ? '20' : '8');
+      await native.setProperty('cache-pause-wait', site.id == Constant.kTwitch ? '3' : '1');
+    }
+    if (!recovery.valid(ticket)) return;
+    _lastProgress = DateTime.now();
+    _healthySince = null;
+    await player.open(Media(url, httpHeaders: playHeaders));
+  }
 
   @override
   void onInit() {
@@ -114,6 +216,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       FollowService.instance.loadData();
     }
     initAutoExit();
+    _watchdog = Timer.periodic(const Duration(seconds: 5), (_) => _watchPlayback());
     showDanmakuState.value = AppSettingsController.instance.danmuEnable.value;
     followed.value = DBService.instance.getFollowExist("${site.id}_$roomId");
     loadData();
@@ -279,13 +382,16 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   /// 加载直播间信息
   void loadData() async {
+    final ticket = recovery.reset();
     try {
       SmartDialog.showLoading(msg: "");
       loadError.value = false;
       error = null;
       update();
       addSysMsg("正在读取直播间信息");
-      detail.value = await site.liveSite.getRoomDetail(roomId: roomId);
+      final loaded = await site.liveSite.getRoomDetail(roomId: roomId);
+      if (!recovery.valid(ticket)) return;
+      detail.value = loaded;
 
       if (site.id == Constant.kDouyin) {
         // 1.6.0之前收藏的WebRid
@@ -334,8 +440,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     } catch (e) {
       Log.logPrint(e);
       //SmartDialog.showToast(e.toString());
+      if (!recovery.valid(ticket)) return;
       loadError.value = true;
-      error = e as Error;
+      error = e;
     } finally {
       SmartDialog.dismiss(status: SmartStatus.loading);
     }
@@ -343,6 +450,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   /// 初始化播放器
   void getPlayQualites() async {
+    final ticket = recovery.generation;
     qualites.clear();
     currentQuality = -1;
 
@@ -350,12 +458,14 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       var playQualites =
           await site.liveSite.getPlayQualites(detail: detail.value!);
 
+      if (!recovery.valid(ticket)) return;
       if (playQualites.isEmpty) {
         SmartDialog.showToast("无法读取播放清晰度");
         return;
       }
       qualites.value = playQualites;
       var qualityLevel = await getQualityLevel();
+      if (!recovery.valid(ticket)) return;
       if (qualityLevel == 2) {
         //最高
         currentQuality = 0;
@@ -390,107 +500,45 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   }
 
   void getPlayUrl() async {
-    playUrls.clear();
-    currentQualityInfo.value = qualites[currentQuality].quality;
-    currentLineInfo.value = "";
-    currentLineIndex = -1;
-    var playUrl = await site.liveSite
-        .getPlayUrls(detail: detail.value!, quality: qualites[currentQuality]);
-    if (playUrl.urls.isEmpty) {
-      SmartDialog.showToast("无法读取播放地址");
-      return;
+    final ticket = recovery.reset();
+    try {
+      final quality = qualites[currentQuality];
+      final fresh = detail.value!;
+      currentQualityInfo.value = quality.quality;
+      final urls = await site.liveSite.getPlayUrls(detail: fresh, quality: quality);
+      if (!recovery.valid(ticket)) return;
+      if (urls.urls.isEmpty) throw StateError('无法读取播放地址');
+      playUrls.value = urls.urls;
+      playHeaders = urls.headers;
+      currentLineIndex = 0;
+      await _openCurrentLine(ticket);
+    } catch (_) {
+      if (!recovery.valid(ticket)) return;
+      errorMsg.value = '播放地址获取失败，请刷新重试';
+      _recoverPlayback('取流失败');
     }
-    playUrls.value = playUrl.urls;
-    playHeaders = playUrl.headers;
-    currentLineIndex = 0;
-    currentLineInfo.value = "线路${currentLineIndex + 1}";
-    //重置错误次数
-    mediaErrorRetryCount = 0;
-    initPlaylist();
   }
 
-  void changePlayLine(int index) {
+  void changePlayLine(int index) async {
+    if (index < 0 || index >= playUrls.length) return;
     currentLineIndex = index;
-    //重置错误次数
-    mediaErrorRetryCount = 0;
-    setPlayer();
-  }
-
-  void initPlaylist() async {
-    currentLineInfo.value = "线路${currentLineIndex + 1}";
-    errorMsg.value = "";
-
-    final mediaList = playUrls.map((url) {
-      var finalUrl = url;
-      if (AppSettingsController.instance.playerForceHttps.value) {
-        finalUrl = finalUrl.replaceAll("http://", "https://");
-      }
-      return Media(finalUrl, httpHeaders: playHeaders);
-    }).toList();
-
-    // 初始化播放器并设置 ao 参数
-    await initializePlayer();
-
-    await player.open(Playlist(mediaList));
-  }
-
-  void setPlayer() async {
-    currentLineInfo.value = "线路${currentLineIndex + 1}";
-    errorMsg.value = "";
-
-    await player.jump(currentLineIndex);
+    final ticket = recovery.reset();
+    try { await _openCurrentLine(ticket); } catch (_) {
+      if (recovery.valid(ticket)) _recoverPlayback('切线失败');
+    }
   }
 
   @override
-  void mediaEnd() async {
+  void mediaEnd() {
     super.mediaEnd();
-    if (mediaErrorRetryCount < 2) {
-      Log.d("播放结束，尝试第${mediaErrorRetryCount + 1}次刷新");
-      if (mediaErrorRetryCount == 1) {
-        //延迟一秒再刷新
-        await Future.delayed(const Duration(seconds: 1));
-      }
-      mediaErrorRetryCount += 1;
-      //刷新一次
-      setPlayer();
-      return;
-    }
-
-    Log.d("播放结束");
-    // 遍历线路，如果全部链接都断开就是直播结束了
-    if (playUrls.length - 1 == currentLineIndex) {
-      liveStatus.value = false;
-    } else {
-      changePlayLine(currentLineIndex + 1);
-
-      //setPlayer();
-    }
+    _recoverPlayback('直播流结束');
   }
 
-  int mediaErrorRetryCount = 0;
   @override
-  void mediaError(String error) async {
-    super.mediaEnd();
-    if (mediaErrorRetryCount < 2) {
-      Log.d("播放失败，尝试第${mediaErrorRetryCount + 1}次刷新");
-      if (mediaErrorRetryCount == 1) {
-        //延迟一秒再刷新
-        await Future.delayed(const Duration(seconds: 1));
-      }
-      mediaErrorRetryCount += 1;
-      //刷新一次
-      setPlayer();
-      return;
-    }
-
-    if (playUrls.length - 1 == currentLineIndex) {
-      errorMsg.value = "播放失败";
-      SmartDialog.showToast("播放失败:$error");
-    } else {
-      //currentLineIndex += 1;
-      //setPlayer();
-      changePlayLine(currentLineIndex + 1);
-    }
+  void mediaError(String error) {
+    super.mediaError(error);
+    errorMsg.value = '播放连接中断';
+    _recoverPlayback('播放器错误');
   }
 
   /// 读取SC
@@ -941,6 +989,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   }
 
   void openNaviteAPP() async {
+    if (site.id == Constant.kTwitch) {
+      await launchUrlString(detail.value?.url ?? 'https://www.twitch.tv/', mode: LaunchMode.externalApplication);
+      return;
+    }
     var naviteUrl = "";
     var webUrl = "";
     if (site.id == Constant.kBiliBili) {
@@ -974,6 +1026,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       return;
     }
 
+    recovery.reset();
     rxSite.value = site;
     rxRoomId.value = roomId;
 
@@ -999,7 +1052,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 错误信息：
 ${error?.toString()}
 ----------------
-${error?.stackTrace}''');
+${error is Error ? (error as Error).stackTrace : ""}''');
     SmartDialog.showToast("已复制错误信息");
   }
 
@@ -1053,6 +1106,8 @@ ${error?.stackTrace}''');
 
   @override
   void onClose() {
+    recovery.close();
+    _watchdog?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     scrollController.removeListener(scrollListener);
     autoExitTimer?.cancel();

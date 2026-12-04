@@ -1,0 +1,90 @@
+name: Build Android Desktop Parity
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/android-parity]
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: android-source
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: android-source/simple_live_app/android/**/*.gradle*
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.x'
+          channel: stable
+          cache: true
+      - name: Configure private Android signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SIMPLELIVE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SIMPLELIVE_KEYSTORE_PASSWORD }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/simplelive.p12"
+          chmod 600 "$RUNNER_TEMP/simplelive.p12"
+          KEY_ALIAS=$(keytool -list -J-Duser.language=en -keystore "$RUNNER_TEMP/simplelive.p12" -storetype PKCS12 -storepass:env KEYSTORE_PASSWORD | awk -F, '/PrivateKeyEntry/ {print $1; exit}')
+          test -n "$KEY_ALIAS"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyPassword=%s\nkeyAlias=%s\n' \
+            "$RUNNER_TEMP/simplelive.p12" "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD" "$KEY_ALIAS" \
+            > android-source/simple_live_app/android/key.properties
+      - name: Restore Flutter dependencies
+        working-directory: android-source/simple_live_app
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          for path in [Path('pubspec.yaml')]:
+              text = path.read_text()
+              dependencies, marker, development = text.partition('dev_dependencies:')
+              path.write_text(re.sub(r': \^(\d+\.\d+\.\d+[^\s#]*)', r': \1', dependencies) + marker + development)
+          PY
+          flutter pub get
+      - name: Test desktop parity port
+        working-directory: android-source/simple_live_app
+        run: flutter test test/desktop_parity_test.dart
+      - name: Analyze port
+        working-directory: android-source/simple_live_app
+        run: |
+          dart analyze --fatal-warnings lib/modules/live_room/recovery_guard.dart test/desktop_parity_test.dart
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib/modules/live_room/live_room_controller.dart lib/app/sites.dart ../simple_live_core/lib/src/twitch_site.dart ../simple_live_core/lib/src/danmaku/twitch_danmaku.dart ../simple_live_core/lib/src/common/embedded_json.dart
+      - name: Build release APK
+        working-directory: android-source/simple_live_app
+        run: flutter build apk --release
+      - name: Verify APK signature and contents
+        run: |
+          APK=android-source/simple_live_app/build/app/outputs/flutter-apk/app-release.apk
+          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$BUILD_TOOLS/aapt" dump badging "$APK" > apk-info.txt
+          cat apk-info.txt | head -12
+          sha256sum "$APK" > SHA256SUMS.txt
+          printf 'Source: https://github.com/xiaoyaocz/dart_simple_live\nCommit: ba828e6783b176ea5709fcd09f0eb01dfaceeb51\nLicense: GPL-3.0\nBuild: Android port of desktop 9a7d0f0 functionality; see PORTING.md. Personal signing key.\nDependency adjustment: caret dependencies pinned to the versions declared by upstream.\n' > SOURCE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AllLive-Android-Parity-APK
+          if-no-files-found: error
+          path: |
+            android-source/simple_live_app/build/app/outputs/flutter-apk/app-release.apk
+            android-source/LICENSE
+            SOURCE.txt
+            android-source/PORTING.md
+            SHA256SUMS.txt
+            apk-info.txt
+            android-source/simple_live_app/pubspec.yaml
+            android-source/simple_live_app/pubspec.lock
+            android-source/simple_live_core/pubspec.yaml
+      - name: Archive exact port sources
+        run: tar --exclude=.git --exclude=key.properties --exclude=build --exclude=.dart_tool -czf android-port-source.tar.gz android-source
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AllLive-Android-Parity-Source
+          path: android-port-source.tar.gz

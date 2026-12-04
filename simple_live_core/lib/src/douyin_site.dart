@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'common/embedded_json.dart';
 import 'dart:math';
 
 import 'package:simple_live_core/simple_live_core.dart';
@@ -78,7 +79,7 @@ class DouyinSite implements LiveSite {
           r'\{\\"pathname\\":\\"\/\\",\\"categoryData.*?\]\\n',
         ).firstMatch(result)?.group(0) ??
         "";
-    var renderDataJson = json.decode(
+    var renderDataJson = readEmbeddedObject(
       renderData
           .trim()
           .replaceAll('\\"', '"')
@@ -471,7 +472,7 @@ class DouyinSite implements LiveSite {
         .replaceAll('\\"', '"')
         .replaceAll(r"\\", r"\")
         .replaceAll(']\\n', "");
-    var renderDataJson = json.decode(str);
+    var renderDataJson = readEmbeddedObject(str);
     return renderDataJson["state"];
   }
 
@@ -683,7 +684,7 @@ class DouyinSite implements LiveSite {
       },
     );
     //var requlestUrl = await getAbogusUrl(uri.toString());
-    var requlestUrl = uri.toString();
+    var requlestUrl = DouyinSign.getAbogusUrl(uri.toString(), kDefaultUserAgent);
     var headResp = await HttpClient.instance.head(
       'https://live.douyin.com',
       header: headers,

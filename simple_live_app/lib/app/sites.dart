@@ -4,6 +4,8 @@ import 'package:simple_live_core/simple_live_core.dart';
 
 class Sites {
   static final Map<String, Site> allSites = {
+    Constant.kTwitch: Site(id: Constant.kTwitch, logo: 'assets/images/twitch.png',
+      name: 'Twitch', liveSite: TwitchSite()),
     Constant.kBiliBili: Site(
       id: Constant.kBiliBili,
       logo: "assets/images/bilibili_2.png",
